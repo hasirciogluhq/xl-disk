@@ -1,0 +1,124 @@
+// Linux on x86-64 and arm64: raw system calls. Numbers: arch/x86/entry/syscalls/syscall_64.tbl and include/uapi/asm-generic/unistd.h.
+from "std" import String
+from "error" import DiskError
+from "mode" import OpenMode
+
+#if arch == "x86_64"
+define SYS_CLOSE = 3
+define SYS_LSEEK = 8
+define SYS_PREAD = 17
+define SYS_PWRITE = 18
+define SYS_FLOCK = 73
+define SYS_FSYNC = 74
+define SYS_FDATASYNC = 75
+define SYS_FTRUNCATE = 77
+define SYS_OPENAT = 257
+define SYS_UNLINKAT = 263
+define SYS_RENAMEAT = 264
+define SYS_LINKAT = 265
+#else
+define SYS_FLOCK = 32
+define SYS_UNLINKAT = 35
+define SYS_LINKAT = 37
+define SYS_RENAMEAT = 38
+define SYS_FTRUNCATE = 46
+define SYS_OPENAT = 56
+define SYS_CLOSE = 57
+define SYS_LSEEK = 62
+define SYS_PREAD = 67
+define SYS_PWRITE = 68
+define SYS_FSYNC = 82
+define SYS_FDATASYNC = 83
+#endif
+
+define AT_FDCWD = -100
+define O_RDWR = 2
+define O_CREAT = 64
+define O_EXCL = 128
+define O_CLOEXEC = 524288
+define SEEK_END = 2
+define LOCK_EX_NB = 6           // LOCK_EX | LOCK_NB
+define MODE = 420               // 0644, before the umask
+define EINTR = -4
+define MAX_STEP = 1073741824    // bytes moved by one call; the kernel takes at most 0x7ffff000
+
+export fn osError(code: i64) -> DiskError {
+    switch code {
+        case -2 { return DiskError.NotFound }                   // ENOENT
+        case -17 { return DiskError.Exists }                    // EEXIST
+        case -1, -13, -30 { return DiskError.Denied }           // EPERM, EACCES, EROFS
+        case -28, -122 { return DiskError.NoSpace }             // ENOSPC, EDQUOT
+        case -11 { return DiskError.Locked }                    // EWOULDBLOCK
+        default { return DiskError.System(-code) }
+    }
+}
+
+export fn osOpen(path: *String, mode: OpenMode) -> i64 {
+    local flags = O_CLOEXEC
+    switch mode {
+        case OpenMode.Read { }
+        case OpenMode.Write { flags = O_CLOEXEC | O_RDWR | O_CREAT }
+        case OpenMode.New { flags = O_CLOEXEC | O_RDWR | O_CREAT | O_EXCL }
+    }
+    while true {
+        local r: i64 = syscall(SYS_OPENAT, AT_FDCWD, path.cstr(), flags, MODE)
+        if r != EINTR { return r }
+    }
+}
+
+export fn osClose(h: i64) { syscall(SYS_CLOSE, h) }
+
+export fn osRead(h: i64, buf: *u8, n: usize, offset: u64) -> i64 {
+    while true {
+        local r: i64 = syscall(SYS_PREAD, h, buf, n < MAX_STEP ? n : MAX_STEP, offset)
+        if r != EINTR { return r }
+    }
+}
+
+export fn osWrite(h: i64, buf: *u8, n: usize, offset: u64) -> i64 {
+    while true {
+        local r: i64 = syscall(SYS_PWRITE, h, buf, n < MAX_STEP ? n : MAX_STEP, offset)
+        if r != EINTR { return r }
+    }
+}
+
+export fn osSize(h: i64) -> i64 { return syscall(SYS_LSEEK, h, 0, SEEK_END) }
+
+export fn osTruncate(h: i64, size: u64) -> i64 {
+    while true {
+        local r: i64 = syscall(SYS_FTRUNCATE, h, size)
+        if r != EINTR { return r }
+    }
+}
+
+/// Content and all metadata, or with `dataOnly` just what is needed to read the content back (the size is).
+export fn osSync(h: i64, dataOnly: bool) -> i64 {
+    return dataOnly ? syscall(SYS_FDATASYNC, h) : syscall(SYS_FSYNC, h)
+}
+
+export fn osLock(h: i64) -> i64 {
+    while true {
+        local r: i64 = syscall(SYS_FLOCK, h, LOCK_EX_NB)
+        if r != EINTR { return r }
+    }
+}
+
+export fn osReplace(from_: *String, to: *String) -> i64 {
+    return syscall(SYS_RENAMEAT, AT_FDCWD, from_.cstr(), AT_FDCWD, to.cstr())
+}
+
+/// Gives `from_` the name `to` unless that is taken. The old name may stay.
+export fn osPublish(from_: *String, to: *String) -> i64 {
+    return syscall(SYS_LINKAT, AT_FDCWD, from_.cstr(), AT_FDCWD, to.cstr(), 0)
+}
+
+export fn osRemove(path: *String) -> i64 { return syscall(SYS_UNLINKAT, AT_FDCWD, path.cstr(), 0) }
+
+/// Makes the names in a directory durable.
+export fn osSyncDir(path: *String) -> i64 {
+    local h = osOpen(path, OpenMode.Read)
+    if h < 0 { return h }
+    local r = osSync(h, false)
+    osClose(h)
+    return r
+}

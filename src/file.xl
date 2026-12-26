@@ -1,0 +1,151 @@
+// An open file: reads and writes at a position, appends that leave no torn end behind, sync and an exclusive lock.
+from "std" import String, Result
+from "error" import DiskError
+from "mode" import OpenMode
+from "platform" import osClose, osError, osLock, osOpen, osRead, osSize, osSync, osTruncate, osWrite
+
+define NONE = -1
+
+/// An open file. Positioned reads may run on several threads at once. Writes, `append`, `truncate` and `sync` belong to one writer.
+export class File {
+    handle: i64         // below 0: closed
+    end: u64            // where `append` writes next
+    broken: bool        // a sync failed: the system may have dropped the pages it could not write
+
+    fn init(self, handle: i64, end: u64) {
+        self.handle = handle
+        self.end = end
+        self.broken = false
+    }
+
+    fn drop(self) { self.close() }
+
+    /// Appends up to `n` bytes from `offset` on to `out`; less only at the end of the file. How many.
+    fn readAt(self, offset: u64, n: usize, out: *String) -> Result<usize, DiskError> {
+        if self.handle < 0 { return Result.Err(DiskError.Broken) }
+        if n == 0 { return Result.Ok(0) }       // an empty String has no memory to write a terminator to
+        local before = out.length()
+        out.reserve(before + n)
+        local got: usize = 0
+        while got < n {
+            local r = osRead(self.handle, &out.ptr[before + got], n - got, offset + got as u64)
+            if r < 0 {
+                out.ptr[before] = 0
+                return Result.Err(osError(r))
+            }
+            if r == 0 { break }
+            got += r as usize
+        }
+        out.len = before + got
+        out.ptr[out.len] = 0
+        return Result.Ok(got)
+    }
+
+    /// Appends exactly `n` bytes to `out`; `ShortRead`, with `out` unchanged, when the file ends before.
+    fn readExactAt(self, offset: u64, n: usize, out: *String) -> Result<usize, DiskError> {
+        local before = out.length()
+        local got = self.readAt(offset, n, out)?
+        if got == n { return Result.Ok(n) }
+        out.len = before
+        out.ptr[before] = 0
+        return Result.Err(DiskError.ShortRead)
+    }
+
+    /// Writes all of `data` at `offset`. It is durable after the next `sync`.
+    fn writeAt(self, offset: u64, data: *String) -> Result<usize, DiskError> {
+        if self.handle < 0 || self.broken { return Result.Err(DiskError.Broken) }
+        local n = data.length()
+        local done: usize = 0
+        while done < n {
+            local r = osWrite(self.handle, &data.cstr()[done], n - done, offset + done as u64)
+            if r < 0 { return Result.Err(osError(r)) }
+            if r == 0 { return Result.Err(DiskError.NoSpace) }
+            done += r as usize
+        }
+        if offset + n as u64 > self.end { self.end = offset + n as u64 }
+        return Result.Ok(n)
+    }
+
+    /// Writes `data` behind the end and gives the offset it stands at. After a failure the file has its old length again, so that a
+    /// later append does not stand behind half a record.
+    fn append(self, data: *String) -> Result<u64, DiskError> {
+        local start = self.end
+        switch self.writeAt(start, data) {
+            case Result.Ok(n) { return Result.Ok(start) }
+            case Result.Err(e) {
+                if self.handle >= 0 && !self.broken && osTruncate(self.handle, start) < 0 { self.broken = true }
+                return Result.Err(e)
+            }
+        }
+    }
+
+    /// Returns when content and metadata are on the disk. After one failure every later write and sync fails with `Broken`: the
+    /// system reports a lost page once only, and a second sync that succeeds would say nothing about it.
+    fn sync(self) -> Result<bool, DiskError> { return self.flush(false) }
+
+    /// `sync` without the metadata that is not needed to read the content back, such as times. Faster for a journal.
+    fn syncData(self) -> Result<bool, DiskError> { return self.flush(true) }
+
+    fn flush(self, dataOnly: bool) -> Result<bool, DiskError> {
+        if self.handle < 0 || self.broken { return Result.Err(DiskError.Broken) }
+        local r = osSync(self.handle, dataOnly)
+        if r >= 0 { return Result.Ok(true) }
+        self.broken = true
+        return Result.Err(osError(r))
+    }
+
+    /// Cuts the file, or fills it with zeros, to `size` bytes. `append` goes on there.
+    fn truncate(self, size: u64) -> Result<bool, DiskError> {
+        if self.handle < 0 || self.broken { return Result.Err(DiskError.Broken) }
+        local r = osTruncate(self.handle, size)
+        if r < 0 { return Result.Err(osError(r)) }
+        self.end = size
+        return Result.Ok(true)
+    }
+
+    /// The length now, also when another process changed it.
+    fn size(self) -> Result<u64, DiskError> {
+        if self.handle < 0 { return Result.Err(DiskError.Broken) }
+        local r = osSize(self.handle)
+        return r < 0 ? Result.Err(osError(r)) : Result.Ok(r as u64)
+    }
+
+    /// Takes the exclusive lock of the file, or fails with `Locked` at once. It holds until the file is closed or the process ends,
+    /// and only binds those who ask for it too.
+    fn lock(self) -> Result<bool, DiskError> {
+        if self.handle < 0 { return Result.Err(DiskError.Broken) }
+        local r = osLock(self.handle)
+        return r < 0 ? Result.Err(osError(r)) : Result.Ok(true)
+    }
+
+    /// `drop` does it too. It does not sync.
+    fn close(self) {
+        if self.handle < 0 { return }
+        local h = self.handle
+        self.handle = NONE
+        osClose(h)
+    }
+
+    fn isOpen(self) -> bool { return self.handle >= 0 }
+}
+
+fn open(path: *String, mode: OpenMode) -> Result<File, DiskError> {
+    local h = osOpen(path, mode)
+    if h < 0 { return Result.Err(osError(h)) }
+    local size = osSize(h)
+    if size < 0 {
+        osClose(h)
+        return Result.Err(osError(size))
+    }
+    return Result.Ok(File(h, size as u64))
+}
+
+/// Opens an existing file for reading.
+export fn openRead(path: *String) -> Result<File, DiskError> { return open(path, OpenMode.Read) }
+
+/// Opens a file for reading and writing and makes it when it does not exist. The content stays. A new name is durable only after
+/// `syncDir` of its directory.
+export fn openWrite(path: *String) -> Result<File, DiskError> { return open(path, OpenMode.Write) }
+
+/// Makes a file that must not exist yet, else `Exists`. Others see it while it is written; `createFile` shows it only when whole.
+export fn createNew(path: *String) -> Result<File, DiskError> { return open(path, OpenMode.New) }

@@ -1,0 +1,4 @@
+// xl-disk: files whose content survives a crash. Facade over one backend per system.
+export { DiskError, describe } from "error"
+export { File, openRead, openWrite, createNew } from "file"
+export { replaceFile, createFile, readFile, syncDir, isTemp, removeTemps } from "atomic"

@@ -1,0 +1,131 @@
+// Kills a writing process again and again (SIGKILL) and looks at what it left: every record it reported as synced is there, and a
+// replaced file is always whole. Between two lives half a record is put behind the end, as a loss of power leaves it. The records
+// are large, so that a kill often falls into a write. The process dies, not the machine: what the disk keeps is not tested.
+from "std" import String, Vec, println, format
+from "std/os" import process, args
+from "std/io/stream" import Stream
+from "std/io/files" import makeDirAll, removeAll
+from "std/thread" import sleepMs
+from "../src/index" import openWrite, replaceFile, readFile, removeTemps
+
+define KILLS = 30
+define STDOUT = 1
+
+/// Record `i`: its number, a body whose length depends on it, and a newline.
+fn record(i: u64) -> String {
+    local out = format("{}:", i)
+    for k in 0..(i * 7919 % 97 * 4099) { out.push(b'a' + (i % 26) as u8) }
+    out.push(b'\n')
+    return out
+}
+
+/// How many whole records the journal starts with, and the bytes they take.
+fn recover(text: *String) -> (u64, u64) {
+    local count: u64 = 0
+    local at: usize = 0
+    while true {
+        local want = record(count)
+        if at + want.length() > text.length() || text.asStr()[at..at + want.length()] != want.asStr() { return (count, at as u64) }
+        at += want.length()
+        count++
+    }
+}
+
+/// The child: goes on behind the last whole record and prints the number of each record once it is synced.
+fn writer(dir: *String) -> i32 {
+    local journal = format("{}/journal", dir)
+    local f = openWrite(&journal).unwrap()
+    f.lock().unwrap()
+    local (count, end) = recover(&readFile(&journal).unwrap())
+    f.truncate(end).unwrap()
+    removeTemps(dir)
+    local out = Stream(STDOUT, false)
+    while true {
+        f.append(&record(count)).unwrap()
+        f.syncData().unwrap()
+        out.write(&format("{}\n", count))
+        replaceFile(&format("{}/state", dir), &record(count)).unwrap()
+        count++
+    }
+}
+
+/// The number of the last line of `lines` that ends with a newline; -1 when there is none.
+fn lastAck(lines: *String) -> i64 {
+    local last: i64 = -1
+    local value: i64 = 0
+    for b in lines.asStr() {
+        if b == b'\n' {
+            last = value
+            value = 0
+        } else { value = value * 10 + (b - b'0') as i64 }
+    }
+    return last
+}
+
+/// One life of the writer, ended `delayMs` after `wanted` bytes of reports. Its last acknowledged record, -1 for none.
+fn live(program: *String, dir: *String, wanted: usize, delayMs: u64) -> i64 {
+    local child = process.Command(program.clone())
+    child.arg(String("write"))
+    child.arg(dir.clone())
+    child.stdout(process.Stdio.Piped)
+    if child.start().isSome() { return -1 }
+    local lines = String()
+    while lines.length() < wanted && child.outPipe.readSome(&lines) > 0 { }
+    sleepMs(delayMs)
+    child.kill()
+    lines.append(&child.outPipe.readAll())
+    child.wait()
+    return lastAck(&lines)
+}
+
+/// Puts the first half of record `i` behind the end of the journal.
+fn tear(journal: *String, i: u64) {
+    local whole = record(i)
+    openWrite(journal).unwrap().append(&whole.slice(0, whole.length() / 2)).unwrap()
+}
+
+/// Whether `state` holds exactly one record, or does not exist yet.
+fn stateIsWhole(dir: *String) -> bool {
+    local content = readFile(&format("{}/state", dir))
+    if content.isErr() { return true }
+    local text = content.unwrap()
+    local number: u64 = 0
+    for b in text.asStr() {
+        if b == b':' { break }
+        number = number * 10 + (b - b'0') as u64
+    }
+    return text.equals(&record(number))
+}
+
+@entry fn main(argc: i32, argv: **u8) -> i32 {
+    local given = args.fromArgv(argc, argv)
+    if given.length() == 3 && given.get(1).equals("write") { return writer(given.get(2)) }
+
+    local program = process.executable().unwrap()
+    local dir = format("crash-test-{}", process.id())
+    makeDirAll(&dir)
+    defer removeAll(&dir)
+    local total: u64 = 0
+    for i in 0 as usize..KILLS {
+        local acked = live(&program, &dir, 1 + i, (i % 4) as u64)
+        local path = format("{}/journal", &dir)
+        local journal = readFile(&path).unwrap()
+        local (count, end) = recover(&journal)
+        if acked < 0 || count as i64 <= acked {
+            println("kill {}: record {} was acknowledged, but only {} are whole", i, acked, count)
+            return 1
+        }
+        if count < total {
+            println("kill {}: {} records before, {} now", i, total, count)
+            return 1
+        }
+        if !stateIsWhole(&dir) {
+            println("kill {}: the replaced file is torn", i)
+            return 1
+        }
+        total = count
+        tear(&path, count)
+    }
+    println("{} kills, {} records", KILLS, total)
+    return 0
+}

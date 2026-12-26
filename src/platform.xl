@@ -1,0 +1,10 @@
+// The backend of this system. Each one exports the same functions: a result below 0 is a failure, which `osError` explains.
+#if os == "linux" && (arch == "x86_64" || arch == "aarch64")
+export * from "os_linux"
+#elif os == "macos"
+export * from "os_macos"
+#elif os == "windows"
+export * from "os_windows"
+#else
+#error "xl-disk: no backend for this system"
+#endif
