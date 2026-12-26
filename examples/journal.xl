@@ -1,7 +1,7 @@
 // A small journal: records are appended and synced, and a configuration file is replaced as a whole.
 from "std" import println, String, Result
 from "std/io/files" import removeFile
-from "github.com/hasirciogluhq/xl-disk" import DiskError, describe, openWrite, replaceFile, readFile
+from "../src/index" import DiskError, describe, openWrite, replaceFile, readFile
 
 fn run() -> Result<bool, DiskError> {
     local path = String("journal.log")
