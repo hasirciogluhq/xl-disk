@@ -1,0 +1,30 @@
+// The failures of xl-disk, the same on every system.
+from "std" import String, format
+
+export enum DiskError {
+    NotFound
+    Exists
+    Denied
+    NoSpace
+    /// Another handle holds the lock.
+    Locked
+    /// The file was closed, or an earlier `sync` failed: what was written since the last good one may be lost.
+    Broken
+    /// The file ended before all bytes that were asked for.
+    ShortRead
+    /// Any other failure, with the code of the system.
+    System(i64)
+}
+
+export fn describe(e: *DiskError) -> String {
+    switch *e {
+        case DiskError.NotFound { return String("no such file or directory") }
+        case DiskError.Exists { return String("the file exists") }
+        case DiskError.Denied { return String("permission denied") }
+        case DiskError.NoSpace { return String("no space left on the disk") }
+        case DiskError.Locked { return String("locked by another process") }
+        case DiskError.Broken { return String("the file is closed or an earlier sync failed") }
+        case DiskError.ShortRead { return String("the file ended too early") }
+        case DiskError.System(code) { return format("system error {}", code) }
+    }
+}

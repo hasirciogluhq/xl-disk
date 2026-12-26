@@ -1,0 +1,6 @@
+[package]
+name = "xl-disk"
+description = "Durable files: positioned reads and writes, fsync, locks and atomic replacement"
+root = "src"
+
+[dependencies]

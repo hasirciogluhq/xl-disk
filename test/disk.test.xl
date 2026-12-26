@@ -1,0 +1,164 @@
+// The public API on real files, in a directory of its own under the current one.
+from "std" import String, Vec, Result, format, Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue, expectFalse, expectEqStr
+from "std/os" import process
+from "std/io/files" import makeDirAll, removeAll, exists, listDir
+from "std/thread" import Thread, threadStart, threadJoin
+from "../src/index" import DiskError, File, openRead, openWrite, createNew, replaceFile, createFile, readFile, isTemp, removeTemps
+
+fn root() -> String { return format("disk-test-{}", process.id()) }
+
+fn at(name: str) -> String { return format("{}/{}", root(), name) }
+
+/// The error of `r`, as the name of its case; "ok" when there is none.
+fn failure<V>(r: *Result<V, DiskError>) -> str {
+    switch *r {
+        case Result.Ok(v) { return "ok" }
+        case Result.Err(e) {
+            switch e {
+                case DiskError.NotFound { return "NotFound" }
+                case DiskError.Exists { return "Exists" }
+                case DiskError.Denied { return "Denied" }
+                case DiskError.NoSpace { return "NoSpace" }
+                case DiskError.Locked { return "Locked" }
+                case DiskError.Broken { return "Broken" }
+                case DiskError.ShortRead { return "ShortRead" }
+                case DiskError.System(code) { return "System" }
+            }
+        }
+    }
+}
+
+fn positions(t: *T) {
+    local f = openWrite(&at("positions")).unwrap()
+    expectEq(t, f.append(&String("hello ")).unwrap() as i64, 0)
+    expectEq(t, f.append(&String("world")).unwrap() as i64, 6)
+    f.writeAt(0, &String("J")).unwrap()
+    f.syncData().unwrap()
+    expectEq(t, f.size().unwrap() as i64, 11)
+
+    local out = String("> ")
+    expectEq(t, f.readAt(6, 100, &out).unwrap() as i64, 5)
+    expectEqStr(t, out.asStr(), "> world")
+    expectEq(t, f.readAt(11, 5, &out).unwrap() as i64, 0)
+    expectEq(t, f.readExactAt(0, 5, &out).unwrap() as i64, 5)
+    expectEqStr(t, out.asStr(), "> worldJello")
+    local short = f.readExactAt(8, 5, &out)
+    expectEqStr(t, failure(&short), "ShortRead")
+    expectEqStr(t, out.asStr(), "> worldJello")
+}
+
+fn reopening(t: *T) {
+    local path = at("reopening")
+    { openWrite(&path).unwrap().append(&String("one")).unwrap() }
+    local f = openWrite(&path).unwrap()
+    expectEq(t, f.append(&String("two")).unwrap() as i64, 3)
+    f.truncate(4).unwrap()
+    expectEq(t, f.append(&String("!")).unwrap() as i64, 4)
+    f.sync().unwrap()
+    expectEqStr(t, readFile(&path).unwrap().asStr(), "onet!")
+}
+
+fn refusals(t: *T) {
+    local missing = openRead(&at("missing"))
+    expectEqStr(t, failure(&missing), "NotFound")
+    expectFalse(t, exists(&at("missing")))
+
+    local first = createNew(&at("new"))
+    expectEqStr(t, failure(&first), "ok")
+    local second = createNew(&at("new"))
+    expectEqStr(t, failure(&second), "Exists")
+
+    replaceFile(&at("readonly"), &String("x")).unwrap()
+    local reader = openRead(&at("readonly")).unwrap()
+    expectTrue(t, reader.append(&String("y")).isErr())
+    expectEqStr(t, readFile(&at("readonly")).unwrap().asStr(), "x")
+
+    reader.close()
+    reader.close()
+    expectFalse(t, reader.isOpen())
+    local out = String()
+    local closed = reader.readAt(0, 1, &out)
+    expectEqStr(t, failure(&closed), "Broken")
+}
+
+fn locking(t: *T) {
+    local path = at("lock")
+    local holder = openWrite(&path).unwrap()
+    holder.lock().unwrap()
+    local other = openWrite(&path).unwrap()
+    local refused = other.lock()
+    expectEqStr(t, failure(&refused), "Locked")
+    holder.append(&String("held")).unwrap()
+    expectEqStr(t, readFile(&path).unwrap().asStr(), "held")      // a lock does not keep readers out
+    holder.close()
+    local free = other.lock()
+    expectEqStr(t, failure(&free), "ok")
+}
+
+fn replacing(t: *T) {
+    local path = at("whole")
+    replaceFile(&path, &String("first")).unwrap()
+    replaceFile(&path, &String("")).unwrap()
+    expectEqStr(t, readFile(&path).unwrap().asStr(), "")
+    replaceFile(&path, &String("third")).unwrap()
+    expectEqStr(t, readFile(&path).unwrap().asStr(), "third")
+    local taken = createFile(&path, &String("fourth"))
+    expectEqStr(t, failure(&taken), "Exists")
+    expectEqStr(t, readFile(&path).unwrap().asStr(), "third")
+    local nowhere = replaceFile(&at("no/such/dir"), &String("x"))
+    expectEqStr(t, failure(&nowhere), "NotFound")
+    for name in listDir(&root()) { expectFalse(t, isTemp(name)) }
+}
+
+fn leftovers(t: *T) {
+    createNew(&at("a.xl-disk-tmp-0123456789abcdef")).unwrap()
+    expectEq(t, removeTemps(&root()) as i64, 1)
+    expectEq(t, removeTemps(&root()) as i64, 0)
+}
+
+define RACERS = 8
+define ROUNDS = 25
+struct Racer { id: usize, wins: [bool; 25] }
+
+fn race(arg: *void) {
+    local me = arg as *Racer
+    for i in 0..ROUNDS {
+        me.wins[i] = createFile(&format("{}/race-{}", root(), i), &format("racer {}", me.id)).isOk()
+    }
+}
+
+/// Of the threads that create one name at the same time exactly one wins, and the file holds what that one wrote.
+fn racing(t: *T) {
+    local racers = [Racer { id: 0, wins: [false; 25] }; 8]
+    local threads = Vec<Thread>()
+    for i in 0 as usize..RACERS {
+        racers[i].id = i
+        threads.push(threadStart(race, &racers[i] as *void))
+    }
+    for thread in threads { threadJoin(*thread) }
+    for round in 0..ROUNDS {
+        local winners = 0
+        local content = readFile(&format("{}/race-{}", root(), round)).unwrap()
+        for i in 0..RACERS {
+            if !racers[i].wins[round] { continue }
+            winners++
+            expectTrue(t, content.equals(&format("racer {}", i)))
+        }
+        expectEq(t, winners, 1)
+    }
+}
+
+@entry fn main() -> i32 {
+    makeDirAll(&root())
+    defer removeAll(&root())
+    local s = Suite { }
+    suiteInit(&s)
+    test(&s, "reads and writes at positions", positions)
+    test(&s, "appends behind the end after a reopen and a truncate", reopening)
+    test(&s, "refuses what it must", refusals)
+    test(&s, "locks out a second handle", locking)
+    test(&s, "replaces and creates whole files", replacing)
+    test(&s, "removes what a crash left", leftovers)
+    test(&s, "lets one of many create a file", racing)
+    return suiteRun(&s)
+}

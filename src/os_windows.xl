@@ -1,0 +1,139 @@
+// Windows: kernel32. Failures are the negated code of GetLastError (winerror.h).
+from "std" import String, Vec
+from "std/encoding/utf16" import fromUtf8
+from "error" import DiskError
+from "mode" import OpenMode
+
+@library("kernel32") declare fn CreateFileW(path: *u16, access: u32, share: u32, security: *void, disposition: u32, flags: u32, template: i64) -> i64
+@library("kernel32") declare fn CloseHandle(h: i64) -> i32
+@library("kernel32") declare fn ReadFile(h: i64, buf: *u8, n: u32, done: *u32, overlapped: *Overlapped) -> i32
+@library("kernel32") declare fn WriteFile(h: i64, buf: *u8, n: u32, done: *u32, overlapped: *Overlapped) -> i32
+@library("kernel32") declare fn FlushFileBuffers(h: i64) -> i32
+@library("kernel32") declare fn GetFileSizeEx(h: i64, size: *i64) -> i32
+@library("kernel32") declare fn SetFilePointerEx(h: i64, distance: i64, at: *i64, from_: u32) -> i32
+@library("kernel32") declare fn SetEndOfFile(h: i64) -> i32
+@library("kernel32") declare fn LockFileEx(h: i64, flags: u32, reserved: u32, low: u32, high: u32, overlapped: *Overlapped) -> i32
+@library("kernel32") declare fn MoveFileExW(src: *u16, dst: *u16, flags: u32) -> i32
+@library("kernel32") declare fn DeleteFileW(path: *u16) -> i32
+@library("kernel32") declare fn GetLastError() -> u32
+
+/// OVERLAPPED (minwinbase.h).
+@repr(c) struct Overlapped { internal: usize, internalHigh: usize, low: u32, high: u32, event: usize }
+staticAssert(sizeOf(Overlapped) == 32, "OVERLAPPED is 32 bytes")
+
+define GENERIC_READ = 0x80000000
+define GENERIC_READ_WRITE = 0xC0000000
+define SHARE_ALL = 7                    // read, write and delete, as on the other systems
+define CREATE_NEW = 1
+define OPEN_EXISTING = 3
+define OPEN_ALWAYS = 4
+define ATTRIBUTE_NORMAL = 128
+define LOCK_EXCLUSIVE_NOW = 3           // LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY
+define MOVE_REPLACE_THROUGH = 9         // MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+define MOVE_THROUGH = 8                 // MOVEFILE_WRITE_THROUGH
+define ERROR_HANDLE_EOF = -38
+define MAX_STEP = 1073741824
+
+/// The lock covers one byte far behind any data: a lock of Windows also keeps others from reading the bytes it covers.
+define LOCK_HIGH = 0x7FFFFFFF
+
+/// Text for a W function, with its terminator.
+class WideText {
+    units: Vec<u16>
+    fn init(self, text: *String) {
+        local cap = text.length() + 1
+        self.units = Vec<u16>()
+        self.units.reserve(cap)
+        for i in 0..cap { self.units.push(0) }
+        fromUtf8(text.asStr().ptr, text.length(), self.units.get(0), cap, true)
+    }
+    fn ptr(self) -> *u16 { return self.units.get(0) }
+}
+
+fn failed() -> i64 {
+    local code = GetLastError() as i64
+    return code == 0 ? -1 : -code
+}
+
+fn at(offset: u64) -> Overlapped {
+    return Overlapped { internal: 0, internalHigh: 0, low: (offset & 0xFFFFFFFF) as u32, high: (offset >> 32) as u32, event: 0 }
+}
+
+export fn osError(code: i64) -> DiskError {
+    switch code {
+        case -2, -3 { return DiskError.NotFound }               // ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND
+        case -80, -183 { return DiskError.Exists }              // ERROR_FILE_EXISTS, ERROR_ALREADY_EXISTS
+        case -5, -19 { return DiskError.Denied }                // ERROR_ACCESS_DENIED, ERROR_WRITE_PROTECT
+        case -39, -112 { return DiskError.NoSpace }             // ERROR_HANDLE_DISK_FULL, ERROR_DISK_FULL
+        case -33 { return DiskError.Locked }                    // ERROR_LOCK_VIOLATION
+        default { return DiskError.System(-code) }
+    }
+}
+
+export fn osOpen(path: *String, mode: OpenMode) -> i64 {
+    local wide = WideText(path)
+    local access: u32 = GENERIC_READ_WRITE
+    local disposition: u32 = OPEN_ALWAYS
+    switch mode {
+        case OpenMode.Read {
+            access = GENERIC_READ
+            disposition = OPEN_EXISTING
+        }
+        case OpenMode.Write { }
+        case OpenMode.New { disposition = CREATE_NEW }
+    }
+    local h = CreateFileW(wide.ptr(), access, SHARE_ALL, nil, disposition, ATTRIBUTE_NORMAL, 0)
+    return h == -1 ? failed() : h
+}
+
+export fn osClose(h: i64) { CloseHandle(h) }
+
+export fn osRead(h: i64, buf: *u8, n: usize, offset: u64) -> i64 {
+    local where_ = at(offset)
+    local done: u32 = 0
+    if ReadFile(h, buf, (n < MAX_STEP ? n : MAX_STEP) as u32, &done, &where_) != 0 { return done as i64 }
+    local code = failed()
+    return code == ERROR_HANDLE_EOF ? 0 : code
+}
+
+export fn osWrite(h: i64, buf: *u8, n: usize, offset: u64) -> i64 {
+    local where_ = at(offset)
+    local done: u32 = 0
+    return WriteFile(h, buf, (n < MAX_STEP ? n : MAX_STEP) as u32, &done, &where_) != 0 ? done as i64 : failed()
+}
+
+export fn osSize(h: i64) -> i64 {
+    local size: i64 = 0
+    return GetFileSizeEx(h, &size) != 0 ? size : failed()
+}
+
+export fn osTruncate(h: i64, size: u64) -> i64 {
+    if SetFilePointerEx(h, size as i64, nil, 0) == 0 { return failed() }
+    return SetEndOfFile(h) != 0 ? 0 : failed()
+}
+
+export fn osSync(h: i64, dataOnly: bool) -> i64 { return FlushFileBuffers(h) != 0 ? 0 : failed() }
+
+export fn osLock(h: i64) -> i64 {
+    local where_ = Overlapped { internal: 0, internalHigh: 0, low: 0, high: LOCK_HIGH, event: 0 }
+    return LockFileEx(h, LOCK_EXCLUSIVE_NOW, 0, 1, 0, &where_) != 0 ? 0 : failed()
+}
+
+export fn osReplace(from_: *String, to: *String) -> i64 {
+    local (a, b) = (WideText(from_), WideText(to))
+    return MoveFileExW(a.ptr(), b.ptr(), MOVE_REPLACE_THROUGH) != 0 ? 0 : failed()
+}
+
+/// Gives `from_` the name `to` unless that is taken. The old name may stay.
+export fn osPublish(from_: *String, to: *String) -> i64 {
+    local (a, b) = (WideText(from_), WideText(to))
+    return MoveFileExW(a.ptr(), b.ptr(), MOVE_THROUGH) != 0 ? 0 : failed()
+}
+
+export fn osRemove(path: *String) -> i64 {
+    local wide = WideText(path)
+    return DeleteFileW(wide.ptr()) != 0 ? 0 : failed()
+}
+
+/// Windows has no call for it: MOVEFILE_WRITE_THROUGH returns after the move is on the disk.
+export fn osSyncDir(path: *String) -> i64 { return 0 }

@@ -1,0 +1,117 @@
+// Whole files that are seen either with all of their content or not at all, also after a crash: the content goes to a file beside
+// the target, is synced, and only then gets the name.
+from "std" import String, Result, assert
+from "std/random" import randomU64
+from "std/io/files" import listDir
+from "error" import DiskError
+from "file" import File, createNew, openRead
+from "platform" import osError, osPublish, osRemove, osReplace, osSyncDir
+
+const MARK = ".xl-disk-tmp-"
+
+/// The directory part of `path`, "." when there is none.
+fn parent(path: *String) -> String {
+    local cut: usize = 0
+    for b, i in path.asStr() { if b == b'/' || b == b'\\' && onWindows() { cut = i + 1 } }
+    if cut == 0 { return String(".") }
+    return path.slice(0, cut > 1 ? cut - 1 : 1)
+}
+
+#if os == "windows"
+fn onWindows() -> bool { return true }
+#else
+fn onWindows() -> bool { return false }
+#endif
+
+@test fn theParentOfAPath() {
+    assert!(parent(&String("a.txt")).equals("."))
+    assert!(parent(&String("/a.txt")).equals("/"))
+    assert!(parent(&String("x/y/a.txt")).equals("x/y"))
+}
+
+/// Writes `data` durably to a new file beside `path` and gives its name.
+fn stage(path: *String, data: *String) -> Result<String, DiskError> {
+    local temp = path.clone()
+    temp.append(MARK)
+    temp.append(&hex(randomU64()))
+    local f = createNew(&temp)?
+    local failure = write(&f, data)
+    f.close()
+    switch failure {
+        case Result.Ok(done) { return Result.Ok(temp) }
+        case Result.Err(e) {
+            osRemove(&temp)
+            return Result.Err(e)
+        }
+    }
+}
+
+fn write(f: *File, data: *String) -> Result<bool, DiskError> {
+    f.append(data)?
+    return f.sync()
+}
+
+fn hex(v: u64) -> String {
+    local out = String()
+    for i in 0..16 {
+        local d = ((v >> ((15 - i) * 4) as u64) & 15) as u8
+        out.push(d < 10 ? b'0' + d : b'a' + (d - 10))
+    }
+    return out
+}
+
+@test fn hexHasSixteenDigits() {
+    assert!(hex(0).equals("0000000000000000"))
+    assert!(hex(0xF00000000000001A).equals("f00000000000001a"))
+}
+
+/// Gives `path` the content `data`, whether it existed or not. After a crash it has the old content or the new, never a mix.
+export fn replaceFile(path: *String, data: *String) -> Result<bool, DiskError> {
+    local temp = stage(path, data)?
+    local r = osReplace(&temp, path)
+    if r < 0 {
+        osRemove(&temp)
+        return Result.Err(osError(r))
+    }
+    return syncDir(&parent(path))
+}
+
+/// Makes `path` with the content `data`, or fails with `Exists`. Of several that try at once exactly one succeeds, and nobody
+/// sees a part of the content.
+export fn createFile(path: *String, data: *String) -> Result<bool, DiskError> {
+    local temp = stage(path, data)?
+    local r = osPublish(&temp, path)
+    osRemove(&temp)             // on Windows the name is gone already
+    if r < 0 { return Result.Err(osError(r)) }
+    return syncDir(&parent(path))
+}
+
+/// The whole content of a file.
+export fn readFile(path: *String) -> Result<String, DiskError> {
+    local f = openRead(path)?
+    local out = String()
+    f.readExactAt(0, f.end as usize, &out)?
+    return Result.Ok(out)
+}
+
+/// Makes the names in a directory durable: files that were made, renamed or removed there. Nothing to do on Windows.
+export fn syncDir(path: *String) -> Result<bool, DiskError> {
+    local r = osSyncDir(path)
+    return r < 0 ? Result.Err(osError(r)) : Result.Ok(true)
+}
+
+/// True for the name of a file that `replaceFile` or `createFile` left behind in a crash. A listing should pass over it.
+export fn isTemp(name: *String) -> bool { return name.contains(MARK) }
+
+/// Removes what a crash left in `dir`; how many. Only for a start, when nobody writes there.
+export fn removeTemps(dir: *String) -> usize {
+    local count: usize = 0
+    for name in listDir(dir) {
+        if !isTemp(name) { continue }
+        local path = dir.clone()
+        path.append("/")
+        path.append(name)
+        if osRemove(&path) >= 0 { count++ }
+    }
+    return count
+}

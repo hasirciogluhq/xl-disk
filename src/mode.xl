@@ -1,0 +1,9 @@
+// How a file is opened; shared by the backends.
+export enum OpenMode {
+    /// Read an existing file.
+    Read
+    /// Read and write; made when it does not exist.
+    Write
+    /// Read and write a file that must not exist yet.
+    New
+}
